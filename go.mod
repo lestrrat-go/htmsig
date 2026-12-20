@@ -1,6 +1,6 @@
 module github.com/lestrrat-go/htmsig
 
-go 1.24.4
+go 1.26.12
 
 require (
 	github.com/lestrrat-go/blackmagic v1.0.4
