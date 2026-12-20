@@ -33,7 +33,7 @@ jobs:
           go-version: ${{ matrix.go }}
           check-latest: true
       - name: Install tparse
-        run: go install github.com/mfridman/tparse@latest
+        run: go install github.com/mfridman/tparse@v0.12.2
       - name: Check difference between generation code and commit code
         run: git diff --exit-code
       - name: make tidy

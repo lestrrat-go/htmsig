@@ -2,6 +2,7 @@ name: CI
 on:
   pull_request:
     branches:
+      - v1
       - main
       - v1
 
