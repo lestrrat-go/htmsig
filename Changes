@@ -1,7 +1,7 @@
 Changes
 =======
 
-v1.0.1 (unreleased)
+v1.0.1 22 Dec 2026
 * Security fixes for RFC 9421 conformance. Please upgrade.
 * All lines of a repeated field are now signed and verified, not only the first.
 * @query-param rejects a parameter that occurs more than once.
