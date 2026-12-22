@@ -2,6 +2,7 @@ package component
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -293,11 +294,15 @@ func resolveHeader(_ context.Context, comp Identifier, hdr http.Header) (string,
 
 	// Handle bs parameter (byte sequence)
 	if comp.HasParameter("bs") {
-		// For bs parameter, we wrap the field value
-		if len(values) > 1 {
-			return "", fmt.Errorf("bs parameter requires single header value for field %q", comp.name)
+		// RFC 9421 Section 2.1.3: wrap each field line as a byte sequence
+		if comp.HasParameter("sf") || comp.HasParameter("key") {
+			return "", fmt.Errorf("bs parameter cannot be combined with sf or key for field %q", comp.name)
 		}
-		return values[0], nil
+		wrapped := make([]string, len(values))
+		for i, v := range values {
+			wrapped[i] = ":" + base64.StdEncoding.EncodeToString([]byte(strings.Trim(v, " \t"))) + ":"
+		}
+		return strings.Join(wrapped, ", "), nil
 	}
 
 	// RFC 9421 Section 2.1: trim each field line, then join all of them in order
