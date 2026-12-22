@@ -240,6 +240,10 @@ func resolveRequestDerivedComponentFromInfo(ctx context.Context, comp Identifier
 		if len(values) == 0 {
 			return "", fmt.Errorf("query parameter %q not found", paramName)
 		}
+		// RFC 9421 Section 2.2.8: a repeated parameter cannot be covered
+		if len(values) > 1 {
+			return "", fmt.Errorf("query parameter %q occurs more than once", paramName)
+		}
 		return values[0], nil
 	default:
 		return "", fmt.Errorf("unknown derived component: %s", comp.name)
