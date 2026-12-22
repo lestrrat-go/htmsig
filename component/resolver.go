@@ -122,18 +122,12 @@ func RequestInfoFromHTTP(req *http.Request) *RequestInfo {
 		targetURI += "?" + req.URL.RawQuery
 	}
 
-	// Normalize path for consistency
-	path := req.URL.Path
-	if path == "" {
-		path = "/"
-	}
-
 	return &RequestInfo{
 		Headers:   req.Header,
 		Method:    req.Method,
 		Scheme:    scheme,
 		Authority: authority,
-		Path:      path,
+		Path:      escapedPath,
 		RawQuery:  req.URL.RawQuery,
 		TargetURI: targetURI,
 	}
