@@ -3,10 +3,12 @@ package input
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/lestrrat-go/blackmagic"
 	"github.com/lestrrat-go/htmsig/component"
+	"github.com/lestrrat-go/htmsig/internal/serialize"
 	"github.com/lestrrat-go/sfv"
 )
 
@@ -35,6 +37,11 @@ type Definition struct {
 
 	// Additional parameters.
 	params map[string]any
+	extra  []string                // Names in params, in the order they were added
+	raw    map[string]sfv.BareItem // Parsed values of params, which keep their type
+
+	// Order of the signature parameters as received. Empty for a built Definition.
+	order []string
 }
 
 // DefinitionBuilder helps build Definition objects
@@ -120,6 +127,10 @@ func (b *DefinitionBuilder) Tag(tag string) *DefinitionBuilder {
 
 // Parameter sets an additional parameter
 func (b *DefinitionBuilder) Parameter(key string, value any) *DefinitionBuilder {
+	if _, exists := b.def.params[key]; !exists {
+		b.def.extra = append(b.def.extra, key)
+	}
+	delete(b.def.raw, key)
 	b.def.params[key] = value
 	return b
 }
@@ -253,11 +264,7 @@ func (d *Definition) GetParameter(key string, dst any) error {
 }
 
 func (d *Definition) Parameters() []string {
-	keys := make([]string, 0, len(d.params))
-	for key := range d.params {
-		keys = append(keys, key)
-	}
-	return keys
+	return append(make([]string, 0, len(d.extra)), d.extra...)
 }
 
 // CreatedTime returns the created timestamp as a time.Time
@@ -296,12 +303,22 @@ func (d *Definition) MarshalSFV() ([]byte, error) {
 		return nil, fmt.Errorf("failed to convert definition into sfv: %w", err)
 	}
 
-	// Use custom encoder with no parameter spacing to match RFC 9421 format
 	var buf bytes.Buffer
-	encoder := sfv.NewEncoder(&buf)
-	encoder.SetParameterSpacing("")
-	if err := encoder.Encode(list); err != nil {
-		return nil, fmt.Errorf("failed to encode definition with custom spacing: %w", err)
+	buf.WriteByte('(')
+	for i, comp := range d.components {
+		encoded, err := comp.MarshalSFV()
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode component %q: %w", comp.Name(), err)
+		}
+		if i > 0 {
+			buf.WriteByte(' ')
+		}
+		buf.Write(encoded)
+	}
+	buf.WriteByte(')')
+
+	if err := serialize.Parameters(&buf, list.Parameters()); err != nil {
+		return nil, fmt.Errorf("failed to encode definition: %w", err)
 	}
 	return buf.Bytes(), nil
 }
@@ -319,62 +336,62 @@ func (d *Definition) SFV() (*sfv.InnerList, error) {
 		}
 	}
 
-	// Add standard parameters
+	values, err := d.parameterValues()
+	if err != nil {
+		return nil, err
+	}
+
+	// Received parameters keep their order. The rest follow in a fixed order.
 	params := list.Parameters()
-	if d.created != nil {
-		created := sfv.BareInteger(*d.created)
-		if err := params.Set("created", created); err != nil {
-			return nil, fmt.Errorf("failed to set created parameter: %w", err)
+	names := append([]string(nil), d.order...)
+	names = append(names, "created", "expires", "keyid", "alg", "nonce", "tag")
+	names = append(names, d.extra...)
+	for _, name := range names {
+		value, ok := values[name]
+		if !ok {
+			continue
 		}
-	}
-
-	if d.expires != nil {
-		expires := sfv.BareInteger(*d.expires)
-		if err := params.Set("expires", expires); err != nil {
-			return nil, fmt.Errorf("failed to set expires parameter: %w", err)
-		}
-	}
-
-	if d.keyid != "" {
-		kid := sfv.BareString(d.keyid)
-		if err := params.Set("keyid", kid); err != nil {
-			return nil, fmt.Errorf("failed to set keyid parameter: %w", err)
-		}
-	}
-
-	if d.algorithm != "" {
-		alg := sfv.BareString(d.algorithm)
-		if err := params.Set("alg", alg); err != nil {
-			return nil, fmt.Errorf("failed to set alg parameter: %w", err)
-		}
-	}
-
-	if d.nonce != nil {
-		nonce := sfv.BareString(*d.nonce)
-		if err := params.Set("nonce", nonce); err != nil {
-			return nil, fmt.Errorf("failed to set nonce parameter: %w", err)
-		}
-	}
-
-	if d.tag != nil {
-		tag := sfv.BareString(*d.tag)
-		if err := params.Set("tag", tag); err != nil {
-			return nil, fmt.Errorf("failed to set tag parameter: %w", err)
-		}
-	}
-
-	// Add additional parameters
-	if len(d.params) > 0 {
-		for key, value := range d.params {
-			bi, err := sfv.BareItemFrom(value)
-			if err != nil {
-				return nil, fmt.Errorf("failed to convert parameter %q: %w", key, err)
-			}
-			if err := params.Set(key, bi); err != nil {
-				return nil, fmt.Errorf("failed to set parameter %q: %w", key, err)
-			}
+		if err := params.Set(name, value); err != nil {
+			return nil, fmt.Errorf("failed to set parameter %q: %w", name, err)
 		}
 	}
 
 	return list, nil
+}
+
+// parameterValues returns every signature parameter of the definition by name.
+func (d *Definition) parameterValues() (map[string]sfv.BareItem, error) {
+	values := make(map[string]sfv.BareItem)
+	if d.created != nil {
+		values["created"] = sfv.BareInteger(*d.created)
+	}
+	if d.expires != nil {
+		values["expires"] = sfv.BareInteger(*d.expires)
+	}
+	// An empty keyid or alg is only written when it was received that way
+	if d.keyid != "" || slices.Contains(d.order, "keyid") {
+		values["keyid"] = sfv.BareString(d.keyid)
+	}
+	if d.algorithm != "" || slices.Contains(d.order, "alg") {
+		values["alg"] = sfv.BareString(d.algorithm)
+	}
+	if d.nonce != nil {
+		values["nonce"] = sfv.BareString(*d.nonce)
+	}
+	if d.tag != nil {
+		values["tag"] = sfv.BareString(*d.tag)
+	}
+
+	for _, key := range d.extra {
+		if bi, ok := d.raw[key]; ok {
+			values[key] = bi
+			continue
+		}
+		bi, err := sfv.BareItemFrom(d.params[key])
+		if err != nil {
+			return nil, fmt.Errorf("failed to convert parameter %q: %w", key, err)
+		}
+		values[key] = bi
+	}
+	return values, nil
 }

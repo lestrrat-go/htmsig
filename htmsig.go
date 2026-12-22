@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -100,7 +101,22 @@ func buildSignatureBase(ctx context.Context, def *input.Definition) ([]byte, err
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal component %q: %w", comp.Name(), err)
 		}
-		compKey := string(sfvBytes)
+		// The order of parameters does not make an identifier different
+		sorted := component.New(comp.Name())
+		names := comp.Parameters()
+		slices.Sort(names)
+		for _, name := range names {
+			var value any
+			if err := comp.GetParameter(name, &value); err != nil {
+				return nil, fmt.Errorf("failed to get parameter %q of component %q: %w", name, comp.Name(), err)
+			}
+			sorted = sorted.WithParameter(name, value)
+		}
+		keyBytes, err := sorted.MarshalSFV()
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal component %q: %w", comp.Name(), err)
+		}
+		compKey := string(keyBytes)
 		if _, seen := seenComponents[compKey]; seen {
 			return nil, fmt.Errorf("duplicate component identifier: %s", compKey)
 		}
@@ -131,68 +147,12 @@ func buildSignatureBase(ctx context.Context, def *input.Definition) ([]byte, err
 	// This is the "@signature-params" line that includes the covered components and parameters
 	output.WriteString("\"@signature-params\": ")
 
-	// Build the inner list containing the components and their parameters
-	innerList := sfv.NewInnerList()
-	for _, comp := range def.Components() {
-		sfvComp, err := comp.SFV()
-		if err != nil {
-			return nil, fmt.Errorf("failed to convert component %q to SFV: %w", comp.Name(), err)
-		}
-		if err := innerList.Add(sfvComp); err != nil {
-			return nil, fmt.Errorf("failed to add component to inner list: %w", err)
-		}
+	// The parameters are written as received, including ones this package does not know
+	signatureParams, err := def.MarshalSFV()
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode signature parameters: %w", err)
 	}
-
-	// Add signature parameters (created, expires, keyid, alg, nonce, tag, etc.)
-	params := innerList.Parameters()
-	if created, ok := def.Created(); ok {
-		createdItem := sfv.BareInteger(created)
-		if err := params.Set("created", createdItem); err != nil {
-			return nil, fmt.Errorf("failed to set created parameter: %w", err)
-		}
-	}
-
-	if expires, ok := def.Expires(); ok {
-		expiresItem := sfv.BareInteger(expires)
-		if err := params.Set("expires", expiresItem); err != nil {
-			return nil, fmt.Errorf("failed to set expires parameter: %w", err)
-		}
-	}
-
-	if def.KeyID() != "" {
-		keyidItem := sfv.BareString(def.KeyID())
-		if err := params.Set("keyid", keyidItem); err != nil {
-			return nil, fmt.Errorf("failed to set keyid parameter: %w", err)
-		}
-	}
-
-	if def.Algorithm() != "" {
-		algItem := sfv.BareString(def.Algorithm())
-		if err := params.Set("alg", algItem); err != nil {
-			return nil, fmt.Errorf("failed to set alg parameter: %w", err)
-		}
-	}
-
-	if nonce, ok := def.Nonce(); ok {
-		nonceItem := sfv.BareString(nonce)
-		if err := params.Set("nonce", nonceItem); err != nil {
-			return nil, fmt.Errorf("failed to set nonce parameter: %w", err)
-		}
-	}
-
-	if tag, ok := def.Tag(); ok {
-		tagItem := sfv.BareString(tag)
-		if err := params.Set("tag", tagItem); err != nil {
-			return nil, fmt.Errorf("failed to set tag parameter: %w", err)
-		}
-	}
-
-	// Encode the inner list with no parameter spacing (HTTP Message Signature format)
-	encoder := sfv.NewEncoder(&output)
-	encoder.SetParameterSpacing("")
-	if err := encoder.Encode(innerList); err != nil {
-		return nil, fmt.Errorf("failed to encode inner list: %w", err)
-	}
+	output.Write(signatureParams)
 
 	// Check for non-ASCII characters (RFC 9421 Section 2.5, step 4)
 	result := output.String()
@@ -339,12 +299,18 @@ func verifyWithContext(ctx context.Context, hdr http.Header, keyOrResolver any, 
 		}
 	}
 	// Step 1: Parse Signature and Signature-Input fields (RFC 9421 Section 3.2, step 1)
-	signatureInputHeader := hdr.Get(SignatureInputHeader)
+	signatureInputHeader, err := joinDictionaryLines(hdr, SignatureInputHeader)
+	if err != nil {
+		return fmt.Errorf("htmsig.Verify: %w", err)
+	}
 	if signatureInputHeader == "" {
 		return fmt.Errorf("htmsig.Verify: missing %s header", SignatureInputHeader)
 	}
 
-	signatureHeader := hdr.Get(SignatureHeader)
+	signatureHeader, err := joinDictionaryLines(hdr, SignatureHeader)
+	if err != nil {
+		return fmt.Errorf("htmsig.Verify: %w", err)
+	}
 	if signatureHeader == "" {
 		return fmt.Errorf("htmsig.Verify: missing %s header", SignatureHeader)
 	}
@@ -418,6 +384,30 @@ func verifyWithContext(ctx context.Context, hdr http.Header, keyOrResolver any, 
 	}
 
 	return nil
+}
+
+// joinDictionaryLines combines all lines of a dictionary field. RFC 9421
+// Sections 4.1 and 4.2 require labels to be unique across the lines.
+func joinDictionaryLines(hdr http.Header, name string) (string, error) {
+	lines := hdr.Values(name)
+	if len(lines) < 2 {
+		return hdr.Get(name), nil
+	}
+
+	seen := make(map[string]struct{})
+	for _, line := range lines {
+		dict, err := sfv.ParseDictionary([]byte(line))
+		if err != nil {
+			return "", fmt.Errorf("failed to parse %s header: %w", name, err)
+		}
+		for _, label := range dict.Keys() {
+			if _, ok := seen[label]; ok {
+				return "", fmt.Errorf("label %q appears on more than one %s line", label, name)
+			}
+			seen[label] = struct{}{}
+		}
+	}
+	return strings.Join(lines, ", "), nil
 }
 
 // validateSignatureExpiration validates if a signature has expired based on its expires parameter

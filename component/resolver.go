@@ -2,6 +2,7 @@ package component
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"strings"
@@ -122,18 +123,12 @@ func RequestInfoFromHTTP(req *http.Request) *RequestInfo {
 		targetURI += "?" + req.URL.RawQuery
 	}
 
-	// Normalize path for consistency
-	path := req.URL.Path
-	if path == "" {
-		path = "/"
-	}
-
 	return &RequestInfo{
 		Headers:   req.Header,
 		Method:    req.Method,
 		Scheme:    scheme,
 		Authority: authority,
-		Path:      path,
+		Path:      escapedPath,
 		RawQuery:  req.URL.RawQuery,
 		TargetURI: targetURI,
 	}
@@ -199,6 +194,11 @@ func resolveRequest(ctx context.Context, comp Identifier) (string, error) {
 		return "", fmt.Errorf("no request information available in context")
 	}
 
+	// RFC 9421 Section 2.5, step 2.5: req is only valid when signing a response
+	if comp.HasParameter("req") {
+		return "", fmt.Errorf("'req' parameter cannot be used for %q component in request context", comp.name)
+	}
+
 	compName := comp.name
 	if strings.HasPrefix(compName, "@") {
 		return resolveRequestDerivedComponentFromInfo(ctx, comp, reqInfo)
@@ -217,9 +217,7 @@ func resolveRequestDerivedComponentFromInfo(ctx context.Context, comp Identifier
 	case "@path":
 		return reqInfo.Path, nil
 	case "@query":
-		if reqInfo.RawQuery == "" {
-			return "", fmt.Errorf("query component not found")
-		}
+		// RFC 9421 Section 2.2.7: an absent query has the value "?"
 		return "?" + reqInfo.RawQuery, nil
 	case "@target-uri":
 		return reqInfo.TargetURI, nil
@@ -257,23 +255,41 @@ func resolveResponse(ctx context.Context, comp Identifier) (string, error) {
 	if strings.HasPrefix(compName, "@") {
 		return resolveResponseDerivedComponentFromInfo(ctx, comp, respInfo)
 	}
-	return resolveHeader(ctx, comp, respInfo.Headers)
+	if !comp.HasParameter("req") {
+		return resolveHeader(ctx, comp, respInfo.Headers)
+	}
+
+	// RFC 9421 Section 2.4: with req, the field comes from the related request
+	if err := checkReqParameter(comp); err != nil {
+		return "", err
+	}
+	if respInfo.Request == nil {
+		return "", fmt.Errorf("no request information available for %q component", comp.name)
+	}
+	return resolveHeader(ctx, comp, respInfo.Request.Headers)
+}
+
+func checkReqParameter(comp Identifier) error {
+	var req bool
+	if err := comp.GetParameter("req", &req); err != nil {
+		return fmt.Errorf("failed to get 'req' parameter for %q component: %w", comp.name, err)
+	}
+	if !req {
+		return fmt.Errorf("'req' parameter must be true for %q component in response context", comp.name)
+	}
+	return nil
 }
 
 func resolveResponseDerivedComponentFromInfo(ctx context.Context, comp Identifier, respInfo *ResponseInfo) (string, error) {
 	switch comp.name {
-	case "@method", "@scheme", "@authority", "@path", "@query", "@target-uri":
+	case "@method", "@scheme", "@authority", "@path", "@query", "@query-param", "@target-uri":
 		// Make sure that the ;req parameter is set and true
 		if !comp.HasParameter("req") {
 			return "", fmt.Errorf("missing 'req' parameter for %q component in response context", comp.name)
 		}
 
-		var req bool
-		if err := comp.GetParameter("req", &req); err != nil {
-			return "", fmt.Errorf("failed to get 'req' parameter for %q component: %w", comp.name, err)
-		}
-		if !req {
-			return "", fmt.Errorf("'req' parameter must be true for %q component in response context", comp.name)
+		if err := checkReqParameter(comp); err != nil {
+			return "", err
 		}
 
 		if respInfo.Request == nil {
@@ -296,13 +312,21 @@ func resolveHeader(_ context.Context, comp Identifier, hdr http.Header) (string,
 
 	// Handle bs parameter (byte sequence)
 	if comp.HasParameter("bs") {
-		// For bs parameter, we wrap the field value
-		if len(values) > 1 {
-			return "", fmt.Errorf("bs parameter requires single header value for field %q", comp.name)
+		// RFC 9421 Section 2.1.3: wrap each field line as a byte sequence
+		if comp.HasParameter("sf") || comp.HasParameter("key") {
+			return "", fmt.Errorf("bs parameter cannot be combined with sf or key for field %q", comp.name)
 		}
-		return values[0], nil
+		wrapped := make([]string, len(values))
+		for i, v := range values {
+			wrapped[i] = ":" + base64.StdEncoding.EncodeToString([]byte(strings.Trim(v, " \t"))) + ":"
+		}
+		return strings.Join(wrapped, ", "), nil
 	}
 
-	// Return the first value (RFC 9421 doesn't specify multiple values handling)
-	return values[0], nil
+	// RFC 9421 Section 2.1: trim each field line, then join all of them in order
+	trimmed := make([]string, len(values))
+	for i, v := range values {
+		trimmed[i] = strings.Trim(v, " \t")
+	}
+	return strings.Join(trimmed, ", "), nil
 }

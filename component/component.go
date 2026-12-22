@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/lestrrat-go/blackmagic"
+	"github.com/lestrrat-go/htmsig/internal/serialize"
 	"github.com/lestrrat-go/sfv"
 )
 
@@ -41,6 +42,7 @@ func Status() Identifier {
 type Identifier struct {
 	name       string // Component name (e.g., "@method", "content-type")
 	parameters map[string]any
+	keys       []string // Parameter names in the order they were added
 }
 
 // New creates a new Identifier with the given name
@@ -56,11 +58,7 @@ func (c Identifier) Name() string {
 }
 
 func (c Identifier) Parameters() []string {
-	keys := make([]string, 0, len(c.parameters))
-	for k := range c.parameters {
-		keys = append(keys, k)
-	}
-	return keys
+	return append(make([]string, 0, len(c.keys)), c.keys...)
 }
 
 // WithParameter creates a new component with the parameter added to the component.
@@ -71,10 +69,16 @@ func (c Identifier) WithParameter(key string, value any) Identifier {
 		newParams[k] = v
 	}
 	newParams[key] = value
-	
+
+	newKeys := append([]string(nil), c.keys...)
+	if _, exists := c.parameters[key]; !exists {
+		newKeys = append(newKeys, key)
+	}
+
 	return Identifier{
 		name:       c.name,
 		parameters: newParams,
+		keys:       newKeys,
 	}
 }
 
@@ -94,8 +98,8 @@ func (c *Identifier) SFV() (sfv.Item, error) {
 	item := sfv.String(c.name)
 
 	// Add parameters to the item
-	for k, v := range c.parameters {
-		if err := item.Parameter(k, v); err != nil {
+	for _, k := range c.keys {
+		if err := item.Parameter(k, c.parameters[k]); err != nil {
 			return nil, fmt.Errorf("failed to add parameter %q: %w", k, err)
 		}
 	}
@@ -110,10 +114,13 @@ func (c *Identifier) MarshalSFV() ([]byte, error) {
 		return nil, fmt.Errorf("failed to create SFV item: %w", err)
 	}
 
-	var buf bytes.Buffer
-	enc := sfv.NewEncoder(&buf)
-	enc.SetParameterSpacing("")
-	if err := enc.Encode(sfvc); err != nil {
+	name, err := sfv.BareString(c.name).MarshalSFV()
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode component name: %w", err)
+	}
+
+	buf := bytes.NewBuffer(name)
+	if err := serialize.Parameters(buf, sfvc.Parameters()); err != nil {
 		return nil, fmt.Errorf("failed to encode SFV: %w", err)
 	}
 	return buf.Bytes(), nil
@@ -151,6 +158,7 @@ func FromItem(item sfv.Item) (Identifier, error) {
 			return Identifier{}, fmt.Errorf("failed to convert parameter %q value: %w", pname, err)
 		}
 		id.parameters[pname] = val
+		id.keys = append(id.keys, pname)
 	}
 
 	return id, nil
