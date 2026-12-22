@@ -302,6 +302,10 @@ func resolveHeader(_ context.Context, comp Identifier, hdr http.Header) (string,
 		return values[0], nil
 	}
 
-	// Return the first value (RFC 9421 doesn't specify multiple values handling)
-	return values[0], nil
+	// RFC 9421 Section 2.1: trim each field line, then join all of them in order
+	trimmed := make([]string, len(values))
+	for i, v := range values {
+		trimmed[i] = strings.Trim(v, " \t")
+	}
+	return strings.Join(trimmed, ", "), nil
 }
