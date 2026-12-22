@@ -80,6 +80,31 @@ func (v *Value) Len() int {
 	return len(v.definitions)
 }
 
+// keepParsed records a parsed additional parameter, so that it is written back
+// with the type it was received with.
+func (b *DefinitionBuilder) keepParsed(key string, value sfv.BareItem) {
+	if b.def.raw == nil {
+		b.def.raw = make(map[string]sfv.BareItem)
+	}
+	b.def.raw[key] = value
+}
+
+// knownParameter returns a signature parameter defined by RFC 9421. It reports
+// false if the parameter is absent. It checks the type itself, because
+// sfv.Parameters.Get panics on a mismatch.
+func knownParameter[T sfv.BareItem](params *sfv.Parameters, name string) (T, bool, error) {
+	var zero T
+	value, ok := params.Values[name]
+	if !ok {
+		return zero, false, nil
+	}
+	typed, ok := value.(T)
+	if !ok {
+		return zero, false, fmt.Errorf("parameter %q has the wrong type", name)
+	}
+	return typed, true, nil
+}
+
 func Parse(data []byte) (*Value, error) {
 	// Parse the Signature-Input header field using sfv package
 	dict, err := sfv.ParseDictionary(data)
@@ -121,33 +146,39 @@ func Parse(data []byte) (*Value, error) {
 		params := list.Parameters()
 		if params != nil {
 			// Extract standard parameters using params.Get with correct SFV types
-			var created *sfv.IntegerBareItem
-			if err := params.Get("created", &created); err == nil {
+			if created, ok, err := knownParameter[*sfv.IntegerBareItem](params, "created"); err != nil {
+				return nil, fmt.Errorf("invalid signature %q: %w", key, err)
+			} else if ok {
 				defBuilder.Created(created.Value())
 			}
 
-			var expires *sfv.IntegerBareItem
-			if err := params.Get("expires", &expires); err == nil {
+			if expires, ok, err := knownParameter[*sfv.IntegerBareItem](params, "expires"); err != nil {
+				return nil, fmt.Errorf("invalid signature %q: %w", key, err)
+			} else if ok {
 				defBuilder.Expires(expires.Value())
 			}
 
-			var keyid *sfv.StringBareItem
-			if err := params.Get("keyid", &keyid); err == nil {
+			if keyid, ok, err := knownParameter[*sfv.StringBareItem](params, "keyid"); err != nil {
+				return nil, fmt.Errorf("invalid signature %q: %w", key, err)
+			} else if ok {
 				defBuilder.KeyID(keyid.Value())
 			}
 
-			var alg *sfv.StringBareItem
-			if err := params.Get("alg", &alg); err == nil {
+			if alg, ok, err := knownParameter[*sfv.StringBareItem](params, "alg"); err != nil {
+				return nil, fmt.Errorf("invalid signature %q: %w", key, err)
+			} else if ok {
 				defBuilder.Algorithm(alg.Value())
 			}
 
-			var nonce *sfv.StringBareItem
-			if err := params.Get("nonce", &nonce); err == nil {
+			if nonce, ok, err := knownParameter[*sfv.StringBareItem](params, "nonce"); err != nil {
+				return nil, fmt.Errorf("invalid signature %q: %w", key, err)
+			} else if ok {
 				defBuilder.Nonce(nonce.Value())
 			}
 
-			var tag *sfv.StringBareItem
-			if err := params.Get("tag", &tag); err == nil {
+			if tag, ok, err := knownParameter[*sfv.StringBareItem](params, "tag"); err != nil {
+				return nil, fmt.Errorf("invalid signature %q: %w", key, err)
+			} else if ok {
 				defBuilder.Tag(tag.Value())
 			}
 
@@ -197,9 +228,14 @@ func Parse(data []byte) (*Value, error) {
 							// For unknown types, store the BareItem as-is
 							defBuilder.Parameter(paramKey, paramValue)
 						}
+						defBuilder.keepParsed(paramKey, paramValue)
 					}
 				}
 			}
+		}
+
+		if params != nil {
+			defBuilder.def.order = params.Keys()
 		}
 
 		// Build the definition with proper validation
@@ -217,57 +253,31 @@ func Parse(data []byte) (*Value, error) {
 // MarshalSFV implements the sfv.Marshaler interface for Value
 // A Value marshals to a Dictionary with signature labels as keys and InnerLists as values
 func (v *Value) MarshalSFV() ([]byte, error) {
-	// Create a dictionary
-	dict := sfv.NewDictionary()
-
-	// Add each definition to the dictionary
+	var buf bytes.Buffer
+	seen := make(map[string]struct{}, len(v.definitions))
 	for _, def := range v.definitions {
-		// Marshal the definition to get the InnerList bytes
+		label := def.Label()
+		if _, ok := seen[label]; ok {
+			return nil, fmt.Errorf("duplicate signature label %q", label)
+		}
+		seen[label] = struct{}{}
+
+		// The dictionary rejects labels that are not valid keys
+		if err := sfv.NewDictionary().Set(label, sfv.NewInnerList()); err != nil {
+			return nil, fmt.Errorf("failed to set definition %q in dictionary: %w", label, err)
+		}
+
 		defBytes, err := def.MarshalSFV()
 		if err != nil {
-			return nil, fmt.Errorf("failed to marshal definition %q: %w", def.Label(), err)
+			return nil, fmt.Errorf("failed to marshal definition %q: %w", label, err)
 		}
 
-		// Parse the definition bytes as an InnerList
-		// Since we know it's an InnerList from our MarshalSFV implementation,
-		// we can parse it back
-		result, err := sfv.Parse(defBytes)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse marshaled definition %q: %w", def.Label(), err)
+		if buf.Len() > 0 {
+			buf.WriteString(", ")
 		}
-
-		// The parser returns a List, but for single InnerList, we need to extract it
-		var innerList *sfv.InnerList
-		switch v := result.(type) {
-		case *sfv.InnerList:
-			innerList = v
-		case *sfv.List:
-			// Extract the first (and only) element if it's an InnerList
-			if v.Len() == 1 {
-				if elem, ok := v.Get(0); ok {
-					if il, ok := elem.(*sfv.InnerList); ok {
-						innerList = il
-					}
-				}
-			}
-		}
-
-		if innerList == nil {
-			return nil, fmt.Errorf("expected InnerList for definition %q, got %T", def.Label(), result)
-		}
-
-		// Set the definition in the dictionary
-		if err := dict.Set(def.Label(), innerList); err != nil {
-			return nil, fmt.Errorf("failed to set definition %q in dictionary: %w", def.Label(), err)
-		}
-	}
-
-	// Use custom encoder with no parameter spacing to match RFC 9421 format
-	var buf bytes.Buffer
-	encoder := sfv.NewEncoder(&buf)
-	encoder.SetParameterSpacing("")
-	if err := encoder.Encode(dict); err != nil {
-		return nil, fmt.Errorf("failed to encode value dictionary with custom spacing: %w", err)
+		buf.WriteString(label)
+		buf.WriteByte('=')
+		buf.Write(defBytes)
 	}
 	return buf.Bytes(), nil
 }
