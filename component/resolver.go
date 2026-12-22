@@ -217,9 +217,7 @@ func resolveRequestDerivedComponentFromInfo(ctx context.Context, comp Identifier
 	case "@path":
 		return reqInfo.Path, nil
 	case "@query":
-		if reqInfo.RawQuery == "" {
-			return "", fmt.Errorf("query component not found")
-		}
+		// RFC 9421 Section 2.2.7: an absent query has the value "?"
 		return "?" + reqInfo.RawQuery, nil
 	case "@target-uri":
 		return reqInfo.TargetURI, nil
