@@ -199,6 +199,11 @@ func resolveRequest(ctx context.Context, comp Identifier) (string, error) {
 		return "", fmt.Errorf("no request information available in context")
 	}
 
+	// RFC 9421 Section 2.5, step 2.5: req is only valid when signing a response
+	if comp.HasParameter("req") {
+		return "", fmt.Errorf("'req' parameter cannot be used for %q component in request context", comp.name)
+	}
+
 	compName := comp.name
 	if strings.HasPrefix(compName, "@") {
 		return resolveRequestDerivedComponentFromInfo(ctx, comp, reqInfo)
@@ -256,23 +261,41 @@ func resolveResponse(ctx context.Context, comp Identifier) (string, error) {
 	if strings.HasPrefix(compName, "@") {
 		return resolveResponseDerivedComponentFromInfo(ctx, comp, respInfo)
 	}
-	return resolveHeader(ctx, comp, respInfo.Headers)
+	if !comp.HasParameter("req") {
+		return resolveHeader(ctx, comp, respInfo.Headers)
+	}
+
+	// RFC 9421 Section 2.4: with req, the field comes from the related request
+	if err := checkReqParameter(comp); err != nil {
+		return "", err
+	}
+	if respInfo.Request == nil {
+		return "", fmt.Errorf("no request information available for %q component", comp.name)
+	}
+	return resolveHeader(ctx, comp, respInfo.Request.Headers)
+}
+
+func checkReqParameter(comp Identifier) error {
+	var req bool
+	if err := comp.GetParameter("req", &req); err != nil {
+		return fmt.Errorf("failed to get 'req' parameter for %q component: %w", comp.name, err)
+	}
+	if !req {
+		return fmt.Errorf("'req' parameter must be true for %q component in response context", comp.name)
+	}
+	return nil
 }
 
 func resolveResponseDerivedComponentFromInfo(ctx context.Context, comp Identifier, respInfo *ResponseInfo) (string, error) {
 	switch comp.name {
-	case "@method", "@scheme", "@authority", "@path", "@query", "@target-uri":
+	case "@method", "@scheme", "@authority", "@path", "@query", "@query-param", "@target-uri":
 		// Make sure that the ;req parameter is set and true
 		if !comp.HasParameter("req") {
 			return "", fmt.Errorf("missing 'req' parameter for %q component in response context", comp.name)
 		}
 
-		var req bool
-		if err := comp.GetParameter("req", &req); err != nil {
-			return "", fmt.Errorf("failed to get 'req' parameter for %q component: %w", comp.name, err)
-		}
-		if !req {
-			return "", fmt.Errorf("'req' parameter must be true for %q component in response context", comp.name)
+		if err := checkReqParameter(comp); err != nil {
+			return "", err
 		}
 
 		if respInfo.Request == nil {
