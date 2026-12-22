@@ -1,5 +1,19 @@
 Changes
 =======
 
+v1.0.1 (unreleased)
+* Security fixes for RFC 9421 conformance. Please upgrade.
+* All lines of a repeated field are now signed and verified, not only the first.
+* @query-param rejects a parameter that occurs more than once.
+* @path keeps percent-encoding.
+* The bs parameter encodes each field line as a byte sequence.
+* Response signatures read ;req fields from the request, and request signatures
+  reject ;req. @query-param;req is now supported.
+* @query without a query is "?" instead of an error.
+* @query-param names and values are percent-encoded.
+* All Signature and Signature-Input lines are verified.
+* Incompatibility: signatures made by v1.0.0 over the affected components may
+  no longer verify. Upgrade signers and verifiers together.
+
 v1.0.0 18 Aug 2025
 * Initial release
