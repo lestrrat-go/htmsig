@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 )
 
 type modeKey struct{}
@@ -230,13 +231,7 @@ func resolveRequestDerivedComponentFromInfo(ctx context.Context, comp Identifier
 			return "", fmt.Errorf("@query-param requires 'name' parameter: %w", err)
 		}
 
-		// Parse query string to extract parameter
-		queryValues, err := url.ParseQuery(reqInfo.RawQuery)
-		if err != nil {
-			return "", fmt.Errorf("failed to parse query: %w", err)
-		}
-
-		values := queryValues[paramName]
+		values := queryParamValues(reqInfo.RawQuery, paramName)
 		if len(values) == 0 {
 			return "", fmt.Errorf("query parameter %q not found", paramName)
 		}
@@ -244,7 +239,10 @@ func resolveRequestDerivedComponentFromInfo(ctx context.Context, comp Identifier
 		if len(values) > 1 {
 			return "", fmt.Errorf("query parameter %q occurs more than once", paramName)
 		}
-		return values[0], nil
+		if !utf8.ValidString(values[0]) {
+			return "", fmt.Errorf("query parameter %q is not valid UTF-8", paramName)
+		}
+		return encodeQueryComponent(values[0]), nil
 	default:
 		return "", fmt.Errorf("unknown derived component: %s", comp.name)
 	}
