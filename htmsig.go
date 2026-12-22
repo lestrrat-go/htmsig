@@ -339,12 +339,18 @@ func verifyWithContext(ctx context.Context, hdr http.Header, keyOrResolver any, 
 		}
 	}
 	// Step 1: Parse Signature and Signature-Input fields (RFC 9421 Section 3.2, step 1)
-	signatureInputHeader := hdr.Get(SignatureInputHeader)
+	signatureInputHeader, err := joinDictionaryLines(hdr, SignatureInputHeader)
+	if err != nil {
+		return fmt.Errorf("htmsig.Verify: %w", err)
+	}
 	if signatureInputHeader == "" {
 		return fmt.Errorf("htmsig.Verify: missing %s header", SignatureInputHeader)
 	}
 
-	signatureHeader := hdr.Get(SignatureHeader)
+	signatureHeader, err := joinDictionaryLines(hdr, SignatureHeader)
+	if err != nil {
+		return fmt.Errorf("htmsig.Verify: %w", err)
+	}
 	if signatureHeader == "" {
 		return fmt.Errorf("htmsig.Verify: missing %s header", SignatureHeader)
 	}
@@ -418,6 +424,30 @@ func verifyWithContext(ctx context.Context, hdr http.Header, keyOrResolver any, 
 	}
 
 	return nil
+}
+
+// joinDictionaryLines combines all lines of a dictionary field. RFC 9421
+// Sections 4.1 and 4.2 require labels to be unique across the lines.
+func joinDictionaryLines(hdr http.Header, name string) (string, error) {
+	lines := hdr.Values(name)
+	if len(lines) < 2 {
+		return hdr.Get(name), nil
+	}
+
+	seen := make(map[string]struct{})
+	for _, line := range lines {
+		dict, err := sfv.ParseDictionary([]byte(line))
+		if err != nil {
+			return "", fmt.Errorf("failed to parse %s header: %w", name, err)
+		}
+		for _, label := range dict.Keys() {
+			if _, ok := seen[label]; ok {
+				return "", fmt.Errorf("label %q appears on more than one %s line", label, name)
+			}
+			seen[label] = struct{}{}
+		}
+	}
+	return strings.Join(lines, ", "), nil
 }
 
 // validateSignatureExpiration validates if a signature has expired based on its expires parameter

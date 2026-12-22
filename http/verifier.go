@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/lestrrat-go/htmsig"
 	"github.com/lestrrat-go/htmsig/component"
@@ -67,8 +68,8 @@ func (v *Verifier) VerifyResponse(ctx context.Context, res *http.Response) error
 
 // checkSignatureHeaders checks if required signature headers are present
 func (v *Verifier) checkSignatureHeaders(hdr http.Header) error {
-	sigHeader := hdr.Get(htmsig.SignatureHeader)
-	sigInputHeader := hdr.Get(htmsig.SignatureInputHeader)
+	sigHeader := strings.Join(hdr.Values(htmsig.SignatureHeader), "")
+	sigInputHeader := strings.Join(hdr.Values(htmsig.SignatureInputHeader), "")
 
 	if sigHeader == "" && sigInputHeader == "" {
 		if v.skipOnMissing {
